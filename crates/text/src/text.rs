@@ -121,6 +121,9 @@ pub struct BufferSnapshot {
     remote_id: BufferId,
     replica_id: ReplicaId,
     line_ending: LineEnding,
+    /// When set, inserted text keeps its `\r\n` and `\r` line breaks
+    /// instead of being normalized to `\n`. See [`Buffer::set_keep_line_endings`].
+    keep_line_endings: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -804,6 +807,7 @@ impl Buffer {
                 visible_text,
                 deleted_text: Rope::new(),
                 line_ending,
+                keep_line_endings: false,
                 fragments,
                 insertions,
                 version,
@@ -894,6 +898,14 @@ impl Buffer {
         let (edit_op, edits_patch) = self.snapshot.apply_edit_internal(edits, timestamp);
         self.subscriptions.publish_mut(&edits_patch);
         edit_op
+    }
+
+    /// Keeps the line breaks of inserted text as they are (`\r\n`, `\r`
+    /// and `\n`), for editors that preserve mixed line endings, such as
+    /// NotepadEX. Build such a buffer with [`Buffer::new_normalized`] from
+    /// the unnormalized text. Rows still break at `\n` only.
+    pub fn set_keep_line_endings(&mut self, keep: bool) {
+        self.snapshot.keep_line_endings = keep;
     }
 
     pub fn set_line_ending(&mut self, line_ending: LineEnding) {
@@ -1934,7 +1946,11 @@ impl BufferSnapshot {
 
         let mut fragment_start = old_fragments.start().visible;
         for (range, new_text) in edits {
-            let new_text: Arc<str> = LineEnding::normalize_arc(new_text);
+            let new_text: Arc<str> = if self.keep_line_endings {
+                new_text
+            } else {
+                LineEnding::normalize_arc(new_text)
+            };
             let fragment_end = old_fragments.end().visible;
 
             if fragment_end < range.start {

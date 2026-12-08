@@ -411,6 +411,50 @@ impl Rope {
             })
     }
 
+    /// Byte offset of the `chars`-th `char` of the rope (its length when
+    /// `chars` is past the end). Editors that address text by characters,
+    /// such as NotepadEX, convert with this in O(log n).
+    pub fn char_to_offset(&self, chars: usize) -> usize {
+        if chars >= self.summary().chars {
+            return self.summary().len;
+        }
+        let (start, _, item) = self.chunks.find::<Dimensions<CharOffset, usize>, _>(
+            (),
+            &CharOffset(chars),
+            Bias::Left,
+        );
+        let overshoot = chars - start.0.0;
+        start.1
+            + item.map_or(0, |chunk| {
+                let mut bits = chunk.chars();
+                if overshoot as u32 >= bits.count_ones() {
+                    return chunk.as_slice().len();
+                }
+                for _ in 0..overshoot {
+                    bits &= bits - 1;
+                }
+                bits.trailing_zeros() as usize
+            })
+    }
+
+    /// Number of `char`s before the byte `offset`.
+    pub fn offset_to_char(&self, offset: usize) -> usize {
+        if offset >= self.summary().len {
+            return self.summary().chars;
+        }
+        let (start, _, item) =
+            self.chunks
+                .find::<Dimensions<usize, CharOffset>, _>((), &offset, Bias::Left);
+        let overshoot = offset - start.0;
+        start.1.0
+            + item.map_or(0, |chunk| {
+                let mask = (1 as Bitmap)
+                    .unbounded_shl(overshoot as u32)
+                    .wrapping_sub(1);
+                (chunk.chars() & mask).count_ones() as usize
+            })
+    }
+
     pub fn offset_to_point_utf16(&self, offset: usize) -> PointUtf16 {
         if offset >= self.summary().len {
             return self.summary().lines_utf16();
@@ -1506,6 +1550,20 @@ impl TextDimension for usize {
     }
 }
 
+/// An offset counted in `char`s, see [`Rope::char_to_offset`].
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
+pub struct CharOffset(pub usize);
+
+impl<'a> sum_tree::Dimension<'a, ChunkSummary> for CharOffset {
+    fn zero(_cx: ()) -> Self {
+        Default::default()
+    }
+
+    fn add_summary(&mut self, summary: &'a ChunkSummary, _: ()) {
+        self.0 += summary.text.chars;
+    }
+}
+
 impl<'a> sum_tree::Dimension<'a, ChunkSummary> for OffsetUtf16 {
     fn zero(_cx: ()) -> Self {
         Default::default()
@@ -1736,6 +1794,29 @@ mod tests {
         let text = "🏀".repeat(256);
         rope.push(&text);
         assert_eq!(rope.text(), text);
+    }
+
+    #[test]
+    fn test_char_offsets() {
+        for text in [
+            "",
+            "abc",
+            "a\u{438}\u{4e2d}\u{1f9d8}z\r\n",
+            &"a\u{438}\u{4e2d}\u{1f9d8}z\r\n".repeat(300),
+        ] {
+            let rope = Rope::from(text);
+            let mut chars = 0;
+            for (offset, _) in text.char_indices().chain([(text.len(), ' ')]) {
+                assert_eq!(
+                    rope.char_to_offset(chars),
+                    offset,
+                    "char {chars} of {text:?}"
+                );
+                assert_eq!(rope.offset_to_char(offset), chars);
+                chars += 1;
+            }
+            assert_eq!(rope.char_to_offset(chars + 5), text.len());
+        }
     }
 
     #[test]

@@ -15,6 +15,24 @@ fn init_logger() {
 }
 
 #[test]
+fn test_keep_line_endings() {
+    let mut buffer = Buffer::new_normalized(
+        ReplicaId::LOCAL,
+        BufferId::new(1).unwrap(),
+        LineEnding::Unix,
+        Rope::from("a\r\nb\nc"),
+    );
+    buffer.set_keep_line_endings(true);
+    buffer.edit([(1..1, "x\r\n\ry")]);
+    assert_eq!(buffer.text(), "ax\r\n\ry\r\nb\nc");
+    buffer.undo();
+    assert_eq!(buffer.text(), "a\r\nb\nc");
+    buffer.set_keep_line_endings(false);
+    buffer.edit([(0..0, "z\r\n")]);
+    assert_eq!(buffer.text(), "z\na\r\nb\nc");
+}
+
+#[test]
 fn test_edit() {
     let mut buffer = Buffer::new(ReplicaId::LOCAL, BufferId::new(1).unwrap(), "abc");
     assert_eq!(buffer.text(), "abc");
