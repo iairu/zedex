@@ -741,6 +741,14 @@ impl<T: Item> SumTree<T> {
         }
     }
 
+    /// The items of a tree that is a single leaf.
+    pub fn leaf_items(&self) -> Option<&[T]> {
+        match self.0.as_ref() {
+            Node::Leaf { items, .. } => Some(items),
+            Node::Internal { .. } => None,
+        }
+    }
+
     pub fn extend<I>(&mut self, iter: I, cx: <T::Summary as Summary>::Context<'_>)
     where
         I: IntoIterator<Item = T>,

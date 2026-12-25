@@ -789,6 +789,37 @@ impl<'a> Cursor<'a> {
         slice
     }
 
+    /// Appends the text up to `end_offset` to `text`: what [`Self::slice`] gives, without
+    /// making a rope of it. For short stretches, of which many are put together.
+    pub fn slice_into(&mut self, end_offset: usize, text: &mut String) {
+        assert!(
+            end_offset >= self.offset,
+            "cannot slice backward from {} to {}",
+            self.offset,
+            end_offset
+        );
+        assert!(
+            end_offset <= self.rope.len(),
+            "cannot summarize past end of rope"
+        );
+
+        while let Some(chunk) = self.chunks.item() {
+            let chunk_start = *self.chunks.start();
+            let chunk_end = self.chunks.end();
+            let end = cmp::min(end_offset, chunk_end);
+            text.push_str(&chunk.text[self.offset - chunk_start..end - chunk_start]);
+            if end_offset < chunk_end {
+                break;
+            }
+            self.offset = chunk_end;
+            self.chunks.next();
+            if end_offset == chunk_end {
+                break;
+            }
+        }
+        self.offset = end_offset;
+    }
+
     pub fn summary<D: TextDimension>(&mut self, end_offset: usize) -> D {
         assert!(
             end_offset >= self.offset,
@@ -2275,6 +2306,21 @@ mod tests {
                     actual.cursor(start_ix).summary::<TextSummary>(end_ix),
                     TextSummary::from(&expected[start_ix..end_ix])
                 );
+            }
+
+            // Taking the text in pieces, some as strings and some as ropes, gives all of it.
+            let mut cursor = actual.cursor(0);
+            let mut pieces = String::new();
+            while cursor.offset() < expected.len() {
+                let end_ix = rng.random_range(cursor.offset()..=expected.len());
+                let end_ix = clip_offset(&expected, end_ix, Right);
+                if rng.random() {
+                    cursor.slice_into(end_ix, &mut pieces);
+                } else {
+                    pieces.push_str(&cursor.slice(end_ix).text());
+                }
+                assert_eq!(cursor.offset(), end_ix);
+                assert_eq!(pieces, &expected[..end_ix]);
             }
 
             let mut expected_longest_rows = Vec::new();
