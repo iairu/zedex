@@ -1237,7 +1237,7 @@ impl Buffer {
         let mut old_fragments = self
             .fragments
             .cursor::<Dimensions<Option<&Locator>, usize>>(&None);
-        let mut new_fragments = SumTree::new(&None);
+        let mut new_fragments = FragmentBuilder::new(SumTree::new(&None));
         let mut new_ropes =
             RopeBuilder::new(self.visible_text.cursor(0), self.deleted_text.cursor(0));
 
@@ -1279,7 +1279,7 @@ impl Buffer {
 
         drop(old_fragments);
         let (visible_text, deleted_text) = new_ropes.finish();
-        self.snapshot.fragments = new_fragments;
+        self.snapshot.fragments = new_fragments.to_sum_tree(&None);
         self.snapshot.visible_text = visible_text;
         self.snapshot.deleted_text = deleted_text;
         self.subscriptions.publish_mut(&edits);
@@ -2969,6 +2969,14 @@ impl FragmentBuilder {
     fn append(&mut self, items: SumTree<Fragment>, cx: &Option<clock::Global>) {
         if !items.is_empty() {
             self.summary.add_summary(items.summary(), cx);
+            // Between edits that are close together there are only a few fragments. Copying those
+            // is much faster than grafting a tree for each.
+            if let Some(FragmentChunk::Loose(fragments)) = self.chunks.last_mut()
+                && let Some(few) = items.leaf_items()
+            {
+                fragments.extend_from_slice(few);
+                return;
+            }
             self.chunks.push(FragmentChunk::Tree(items));
         }
     }
@@ -3008,8 +3016,58 @@ impl FragmentBuilder {
 struct RopeBuilder<'a> {
     old_visible_cursor: rope::Cursor<'a>,
     old_deleted_cursor: rope::Cursor<'a>,
-    new_visible: Rope,
-    new_deleted: Rope,
+    new_visible: RopeEnd,
+    new_deleted: RopeEnd,
+}
+
+/// A rope that is appended to. Short pieces are gathered in a string first: appending each to the
+/// rope takes far longer.
+#[derive(Default)]
+struct RopeEnd {
+    rope: Rope,
+    pending: String,
+}
+
+impl RopeEnd {
+    /// Longer pieces share the chunks of the old rope.
+    const SHORT: usize = 1024;
+    const PENDING: usize = 16 * 1024;
+
+    fn append(&mut self, cursor: &mut rope::Cursor, len: usize) {
+        let end = cursor.offset() + len;
+        if len <= Self::SHORT {
+            cursor.slice_into(end, &mut self.pending);
+            if self.pending.len() >= Self::PENDING {
+                self.flush();
+            }
+        } else {
+            self.flush();
+            self.rope.append(cursor.slice(end));
+        }
+    }
+
+    fn push(&mut self, text: &str) {
+        if text.len() <= Self::SHORT {
+            self.pending.push_str(text);
+            if self.pending.len() >= Self::PENDING {
+                self.flush();
+            }
+        } else {
+            self.flush();
+            self.rope.push(text);
+        }
+    }
+
+    fn flush(&mut self) {
+        self.rope.push(&self.pending);
+        self.pending.clear();
+    }
+
+    fn finish(mut self, suffix: Rope) -> Rope {
+        self.flush();
+        self.rope.append(suffix);
+        self.rope
+    }
 }
 
 impl<'a> RopeBuilder<'a> {
@@ -3017,8 +3075,8 @@ impl<'a> RopeBuilder<'a> {
         Self {
             old_visible_cursor,
             old_deleted_cursor,
-            new_visible: Rope::new(),
-            new_deleted: Rope::new(),
+            new_visible: RopeEnd::default(),
+            new_deleted: RopeEnd::default(),
         }
     }
 
@@ -3033,28 +3091,28 @@ impl<'a> RopeBuilder<'a> {
     }
 
     fn push(&mut self, len: usize, was_visible: bool, is_visible: bool) {
-        let text = if was_visible {
-            self.old_visible_cursor
-                .slice(self.old_visible_cursor.offset() + len)
+        let old = if was_visible {
+            &mut self.old_visible_cursor
         } else {
-            self.old_deleted_cursor
-                .slice(self.old_deleted_cursor.offset() + len)
+            &mut self.old_deleted_cursor
         };
-        if is_visible {
-            self.new_visible.append(text);
+        let new = if is_visible {
+            &mut self.new_visible
         } else {
-            self.new_deleted.append(text);
-        }
+            &mut self.new_deleted
+        };
+        new.append(old, len);
     }
 
     fn push_str(&mut self, text: &str) {
         self.new_visible.push(text);
     }
 
-    fn finish(mut self) -> (Rope, Rope) {
-        self.new_visible.append(self.old_visible_cursor.suffix());
-        self.new_deleted.append(self.old_deleted_cursor.suffix());
-        (self.new_visible, self.new_deleted)
+    fn finish(self) -> (Rope, Rope) {
+        (
+            self.new_visible.finish(self.old_visible_cursor.suffix()),
+            self.new_deleted.finish(self.old_deleted_cursor.suffix()),
+        )
     }
 }
 
