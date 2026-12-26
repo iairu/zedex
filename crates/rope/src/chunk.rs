@@ -1,4 +1,7 @@
-use crate::{OffsetUtf16, Point, PointUtf16, TextSummary, Unclipped};
+use crate::{
+    ChunkBitmaps, OffsetUtf16, Point, PointUtf16, TextDimension, TextSummary, Unclipped,
+    block::Block,
+};
 use gpui_util::{debug_panic, is_utf8_char_boundary};
 use heapless::String as ArrayString;
 use std::{cmp, ops::Range};
@@ -13,6 +16,8 @@ pub(crate) type Bitmap = u16;
 pub(crate) const MIN_BASE: usize = MAX_BASE / 2;
 pub(crate) const MAX_BASE: usize = Bitmap::BITS as usize;
 
+/// A chunk of a rope: up to [`Chunk::MASK_BITS`] bytes of text with bitmaps, or a longer
+/// [`Block`], whose bitmaps are empty.
 #[derive(Clone, Debug, Default)]
 pub struct Chunk {
     /// If bit[i] is set, then the character at index i is the start of a UTF-8 character in the
@@ -29,7 +34,19 @@ pub struct Chunk {
     newlines: Bitmap,
     /// If bit[i] is set, then the character at index i is an ascii tab.
     tabs: Bitmap,
-    pub text: ArrayString<MAX_BASE, u8>,
+    text: Text,
+}
+
+#[derive(Clone, Debug)]
+enum Text {
+    Short(ArrayString<MAX_BASE, u8>),
+    Block(Block),
+}
+
+impl Default for Text {
+    fn default() -> Self {
+        Text::Short(ArrayString::new())
+    }
 }
 
 #[inline(always)]
@@ -47,11 +64,222 @@ impl Chunk {
 
     #[inline(always)]
     pub fn new(text: &str) -> Self {
-        let text = {
-            let mut buf = ArrayString::new();
-            buf.push_str(text).unwrap();
-            buf
+        ChunkSlice::new(text).into()
+    }
+
+    pub(crate) fn from_block(block: Block) -> Self {
+        Self {
+            text: Text::Block(block),
+            ..Default::default()
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn block(&self) -> Option<&Block> {
+        match &self.text {
+            Text::Short(_) => None,
+            Text::Block(block) => Some(block),
+        }
+    }
+
+    #[inline(always)]
+    pub fn text(&self) -> &str {
+        match &self.text {
+            Text::Short(text) => text,
+            Text::Block(block) => block.text(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        match &self.text {
+            Text::Short(text) => text.len(),
+            Text::Block(block) => block.len(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline(always)]
+    fn short_mut(&mut self) -> &mut ArrayString<MAX_BASE, u8> {
+        match &mut self.text {
+            Text::Short(text) => text,
+            Text::Block(_) => unreachable!("nothing fits into a block"),
+        }
+    }
+
+    #[inline(always)]
+    pub fn push_str(&mut self, text: &str) {
+        self.append(Chunk::new(text).as_slice());
+    }
+
+    #[inline(always)]
+    pub fn prepend_str(&mut self, text: &str) {
+        self.prepend(Chunk::new(text).as_slice());
+    }
+
+    #[inline(always)]
+    pub fn append(&mut self, slice: ChunkSlice) {
+        if slice.is_empty() {
+            return;
         };
+
+        let base_ix = self.len();
+        self.chars |= slice.chars << base_ix;
+        self.chars_utf16 |= slice.chars_utf16 << base_ix;
+        self.newlines |= slice.newlines << base_ix;
+        self.tabs |= slice.tabs << base_ix;
+        self.short_mut().push_str(slice.text).unwrap();
+    }
+
+    #[inline(always)]
+    pub fn prepend(&mut self, slice: ChunkSlice) {
+        if slice.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            *self = Chunk::new(slice.text);
+            return;
+        }
+
+        let shift = slice.text.len();
+        self.chars = slice.chars | (self.chars << shift);
+        self.chars_utf16 = slice.chars_utf16 | (self.chars_utf16 << shift);
+        self.newlines = slice.newlines | (self.newlines << shift);
+        self.tabs = slice.tabs | (self.tabs << shift);
+
+        let mut new_text = ArrayString::<MAX_BASE, u8>::new();
+        new_text.push_str(slice.text).unwrap();
+        new_text.push_str(self.text()).unwrap();
+        self.text = Text::Short(new_text);
+    }
+
+    /// The chunk with its bitmaps. A block has none: see [`Chunk::window`].
+    #[inline(always)]
+    pub fn as_slice(&self) -> ChunkSlice<'_> {
+        debug_assert!(self.block().is_none());
+        ChunkSlice {
+            chars: self.chars,
+            chars_utf16: self.chars_utf16,
+            newlines: self.newlines,
+            tabs: self.tabs,
+            text: self.text(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn slice(&self, range: Range<usize>) -> ChunkSlice<'_> {
+        self.as_slice().slice(range)
+    }
+
+    /// What `D` is of `range`.
+    #[inline(always)]
+    pub(crate) fn measure<D: TextDimension>(&self, range: Range<usize>) -> D {
+        match self.block() {
+            None => D::from_chunk(self.slice(range)),
+            Some(block) => D::from_text(&block.text()[self.clip_range(range)]),
+        }
+    }
+
+    /// `range` without the characters it has only a part of, which it should not have.
+    pub(crate) fn clip_range(&self, mut range: Range<usize>) -> Range<usize> {
+        let text = self.text();
+        if !text.is_char_boundary(range.start) {
+            log_err_char_boundary(text, range.start);
+            range.start = text.ceil_char_boundary(range.start);
+        }
+        if !text.is_char_boundary(range.end) {
+            log_err_char_boundary(text, range.end);
+            range.end = text.floor_char_boundary(range.end).max(range.start);
+        }
+        range
+    }
+
+    #[inline(always)]
+    pub fn chars(&self) -> Bitmap {
+        self.chars
+    }
+
+    #[inline(always)]
+    pub fn tabs(&self) -> Bitmap {
+        self.tabs
+    }
+
+    #[inline(always)]
+    pub fn newlines(&self) -> Bitmap {
+        self.newlines
+    }
+
+    #[inline(always)]
+    pub fn is_char_boundary(&self, offset: usize) -> bool {
+        match &self.text {
+            Text::Short(text) => {
+                (1 as Bitmap).unbounded_shl(offset as u32) & self.chars != 0 || offset == text.len()
+            }
+            Text::Block(block) => block.text().is_char_boundary(offset),
+        }
+    }
+
+    pub fn floor_char_boundary(&self, index: usize) -> usize {
+        if index >= self.len() {
+            self.len()
+        } else {
+            let mut i = index;
+            while i > 0 {
+                if is_utf8_char_boundary(self.text().as_bytes()[i]) {
+                    break;
+                }
+                i -= 1;
+            }
+
+            i
+        }
+    }
+
+    #[track_caller]
+    #[inline(always)]
+    pub fn assert_char_boundary<const PANIC: bool>(&self, offset: usize) -> bool {
+        if self.is_char_boundary(offset) {
+            return true;
+        }
+        if PANIC || cfg!(debug_assertions) {
+            panic_char_boundary(self.text(), offset);
+        } else {
+            log_err_char_boundary(self.text(), offset);
+            false
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ChunkSlice<'a> {
+    chars: Bitmap,
+    chars_utf16: Bitmap,
+    newlines: Bitmap,
+    tabs: Bitmap,
+    text: &'a str,
+}
+
+impl Into<Chunk> for ChunkSlice<'_> {
+    fn into(self) -> Chunk {
+        Chunk {
+            chars: self.chars,
+            chars_utf16: self.chars_utf16,
+            newlines: self.newlines,
+            tabs: self.tabs,
+            text: Text::Short(self.text.try_into().unwrap()),
+        }
+    }
+}
+
+impl<'a> ChunkSlice<'a> {
+    /// `text`, which is no longer than [`MAX_BASE`].
+    #[inline(always)]
+    pub(crate) fn new(text: &'a str) -> Self {
+        debug_assert!(text.len() <= MAX_BASE);
 
         const CHUNK_SIZE: usize = 8;
 
@@ -92,7 +320,7 @@ impl Chunk {
 
         let chars = Bitmap::from_le_bytes(chars_bytes);
 
-        Chunk {
+        ChunkSlice {
             text,
             chars,
             chars_utf16: (Bitmap::from_le_bytes(chars_utf16_bytes) << 1) | chars,
@@ -102,141 +330,6 @@ impl Chunk {
     }
 
     #[inline(always)]
-    pub fn push_str(&mut self, text: &str) {
-        self.append(Chunk::new(text).as_slice());
-    }
-
-    #[inline(always)]
-    pub fn prepend_str(&mut self, text: &str) {
-        self.prepend(Chunk::new(text).as_slice());
-    }
-
-    #[inline(always)]
-    pub fn append(&mut self, slice: ChunkSlice) {
-        if slice.is_empty() {
-            return;
-        };
-
-        let base_ix = self.text.len();
-        self.chars |= slice.chars << base_ix;
-        self.chars_utf16 |= slice.chars_utf16 << base_ix;
-        self.newlines |= slice.newlines << base_ix;
-        self.tabs |= slice.tabs << base_ix;
-        self.text.push_str(slice.text).unwrap();
-    }
-
-    #[inline(always)]
-    pub fn prepend(&mut self, slice: ChunkSlice) {
-        if slice.is_empty() {
-            return;
-        }
-        if self.text.is_empty() {
-            *self = Chunk::new(slice.text);
-            return;
-        }
-
-        let shift = slice.text.len();
-        self.chars = slice.chars | (self.chars << shift);
-        self.chars_utf16 = slice.chars_utf16 | (self.chars_utf16 << shift);
-        self.newlines = slice.newlines | (self.newlines << shift);
-        self.tabs = slice.tabs | (self.tabs << shift);
-
-        let mut new_text = ArrayString::<MAX_BASE, u8>::new();
-        new_text.push_str(slice.text).unwrap();
-        new_text.push_str(&self.text).unwrap();
-        self.text = new_text;
-    }
-
-    #[inline(always)]
-    pub fn as_slice(&self) -> ChunkSlice<'_> {
-        ChunkSlice {
-            chars: self.chars,
-            chars_utf16: self.chars_utf16,
-            newlines: self.newlines,
-            tabs: self.tabs,
-            text: &self.text,
-        }
-    }
-
-    #[inline(always)]
-    pub fn slice(&self, range: Range<usize>) -> ChunkSlice<'_> {
-        self.as_slice().slice(range)
-    }
-
-    #[inline(always)]
-    pub fn chars(&self) -> Bitmap {
-        self.chars
-    }
-
-    #[inline(always)]
-    pub fn tabs(&self) -> Bitmap {
-        self.tabs
-    }
-
-    #[inline(always)]
-    pub fn newlines(&self) -> Bitmap {
-        self.newlines
-    }
-
-    #[inline(always)]
-    pub fn is_char_boundary(&self, offset: usize) -> bool {
-        (1 as Bitmap).unbounded_shl(offset as u32) & self.chars != 0 || offset == self.text.len()
-    }
-
-    pub fn floor_char_boundary(&self, index: usize) -> usize {
-        if index >= self.text.len() {
-            self.text.len()
-        } else {
-            let mut i = index;
-            while i > 0 {
-                if is_utf8_char_boundary(self.text.as_bytes()[i]) {
-                    break;
-                }
-                i -= 1;
-            }
-
-            i
-        }
-    }
-
-    #[track_caller]
-    #[inline(always)]
-    pub fn assert_char_boundary<const PANIC: bool>(&self, offset: usize) -> bool {
-        if self.is_char_boundary(offset) {
-            return true;
-        }
-        if PANIC || cfg!(debug_assertions) {
-            panic_char_boundary(&self.text, offset);
-        } else {
-            log_err_char_boundary(&self.text, offset);
-            false
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct ChunkSlice<'a> {
-    chars: Bitmap,
-    chars_utf16: Bitmap,
-    newlines: Bitmap,
-    tabs: Bitmap,
-    text: &'a str,
-}
-
-impl Into<Chunk> for ChunkSlice<'_> {
-    fn into(self) -> Chunk {
-        Chunk {
-            chars: self.chars,
-            chars_utf16: self.chars_utf16,
-            newlines: self.newlines,
-            tabs: self.tabs,
-            text: self.text.try_into().unwrap(),
-        }
-    }
-}
-
-impl<'a> ChunkSlice<'a> {
-    #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
     }
@@ -244,6 +337,20 @@ impl<'a> ChunkSlice<'a> {
     #[inline(always)]
     pub fn is_char_boundary(&self, offset: usize) -> bool {
         (1 as Bitmap).unbounded_shl(offset as u32) & self.chars != 0 || offset == self.text.len()
+    }
+
+    #[inline(always)]
+    pub(crate) fn chars(&self) -> Bitmap {
+        self.chars
+    }
+
+    pub(crate) fn bitmaps(self) -> ChunkBitmaps<'a> {
+        ChunkBitmaps {
+            text: self.text,
+            chars: self.chars,
+            tabs: self.tabs,
+            newlines: self.newlines,
+        }
     }
 
     #[inline(always)]
@@ -839,12 +946,12 @@ mod tests {
         assert_eq!(chunk.chars(), expected_chars);
 
         for _ in 0..10 {
-            let mut start = rng.random_range(0..=chunk.text.len());
-            let mut end = rng.random_range(start..=chunk.text.len());
-            while !chunk.text.is_char_boundary(start) {
+            let mut start = rng.random_range(0..=chunk.text().len());
+            let mut end = rng.random_range(start..=chunk.text().len());
+            while !chunk.text().is_char_boundary(start) {
                 start -= 1;
             }
-            while !chunk.text.is_char_boundary(end) {
+            while !chunk.text().is_char_boundary(end) {
                 end -= 1;
             }
             let range = start..end;
