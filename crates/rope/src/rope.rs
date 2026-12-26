@@ -1,3 +1,4 @@
+mod block;
 mod chunk;
 mod offset_utf16;
 mod point;
@@ -11,7 +12,7 @@ use std::{
     ops::{self, AddAssign, Range},
     str,
 };
-use sum_tree::{Bias, Dimension, Dimensions, SumTree};
+use sum_tree::{Bias, Dimension, Dimensions, SeekTarget, SumTree};
 use ztracing::instrument;
 
 pub use chunk::{Chunk, ChunkSlice};
@@ -20,7 +21,10 @@ pub use point::Point;
 pub use point_utf16::PointUtf16;
 pub use unclipped::Unclipped;
 
-use crate::chunk::Bitmap;
+use crate::{
+    block::{Block, Windows},
+    chunk::Bitmap,
+};
 
 #[derive(Clone, Default)]
 pub struct Rope {
@@ -85,7 +89,7 @@ impl Rope {
         } else {
             let (start, _, item) = self.chunks.find::<usize, _>((), &index, Bias::Left);
             let chunk_offset = index - start;
-            let lower_idx = item.map(|chunk| chunk.text.floor_char_boundary(chunk_offset));
+            let lower_idx = item.map(|chunk| chunk.text().floor_char_boundary(chunk_offset));
             lower_idx.map_or_else(|| self.len(), |idx| start + idx)
         }
     }
@@ -96,7 +100,7 @@ impl Rope {
         } else {
             let (start, _, item) = self.chunks.find::<usize, _>((), &index, Bias::Left);
             let chunk_offset = index - start;
-            let upper_idx = item.map(|chunk| chunk.text.ceil_char_boundary(chunk_offset));
+            let upper_idx = item.map(|chunk| chunk.text().ceil_char_boundary(chunk_offset));
             upper_idx.map_or_else(|| self.len(), |idx| start + idx)
         }
     }
@@ -106,10 +110,10 @@ impl Rope {
             && (self
                 .chunks
                 .last()
-                .is_some_and(|c| c.text.len() < chunk::MIN_BASE)
-                || chunk.text.len() < chunk::MIN_BASE)
+                .is_some_and(|c| c.len() < chunk::MIN_BASE)
+                || chunk.len() < chunk::MIN_BASE)
         {
-            self.push_chunk(chunk.as_slice());
+            self.push_part(chunk, 0..chunk.len());
 
             let mut chunks = rope.chunks.cursor::<()>(());
             chunks.next();
@@ -150,13 +154,11 @@ impl Rope {
         }
         self.chunks.update_last(
             |last_chunk| {
-                let split_ix = if last_chunk.text.len() + text.len() <= chunk::MAX_BASE {
+                let split_ix = if last_chunk.len() + text.len() <= chunk::MAX_BASE {
                     text.len()
                 } else {
-                    let mut split_ix = cmp::min(
-                        chunk::MIN_BASE.saturating_sub(last_chunk.text.len()),
-                        text.len(),
-                    );
+                    let mut split_ix =
+                        cmp::min(chunk::MIN_BASE.saturating_sub(last_chunk.len()), text.len());
                     while !text.is_char_boundary(split_ix) {
                         split_ix += 1;
                     }
@@ -173,6 +175,9 @@ impl Rope {
         if text.is_empty() {
             self.check_invariants();
             return;
+        }
+        if text.len() >= block::LARGE {
+            return self.push_blocks(text);
         }
 
         #[cfg(all(test, not(rust_analyzer)))]
@@ -248,14 +253,57 @@ impl Rope {
         self.check_invariants();
     }
 
+    /// Appends `text` in a way that takes less memory, and more time to find places in. It is what
+    /// [`Rope::push`] does with a text of some megabytes; this is for one that comes in parts.
+    pub fn push_blocks(&mut self, text: &str) {
+        // (the last chunk may be too short to have others after it)
+        let last = self.chunks.last().map_or(usize::MAX, |c| c.len());
+        let first = text.ceil_char_boundary(chunk::MIN_BASE.saturating_sub(last));
+        let (first, text) = text.split_at(first.min(text.len()));
+        self.push(first);
+        let (blocks, rest) = block::pieces(text);
+        self.chunks.par_extend(
+            blocks
+                .into_par_iter()
+                .map(|text| Chunk::from_block(Block::new(text))),
+            (),
+        );
+        self.push(rest);
+        self.check_invariants();
+    }
+
+    /// Appends `range` of a chunk of a rope.
+    fn push_part(&mut self, chunk: &Chunk, range: Range<usize>) {
+        let Some(block) = chunk.block() else {
+            return self.push_chunk(chunk.slice(range));
+        };
+        let mut range = chunk.clip_range(range);
+        let text = chunk.text();
+        // the last chunk may be too short to have others after it
+        let missing = self
+            .chunks
+            .last()
+            .map_or(0, |last| chunk::MIN_BASE.saturating_sub(last.len()));
+        if missing > 0 && range.len() > chunk::MAX_BASE {
+            let end = text.ceil_char_boundary(range.start + missing);
+            self.push_chunk(ChunkSlice::new(&text[range.start..end]));
+            range.start = end;
+        }
+        if range.len() > chunk::MAX_BASE {
+            self.chunks.push(Chunk::from_block(block.slice(range)), ());
+        } else if !range.is_empty() {
+            self.push_chunk(ChunkSlice::new(&text[range]));
+        }
+    }
+
     fn push_chunk(&mut self, mut chunk: ChunkSlice) {
         self.chunks.update_last(
             |last_chunk| {
-                let split_ix = if last_chunk.text.len() + chunk.len() <= chunk::MAX_BASE {
+                let split_ix = if last_chunk.len() + chunk.len() <= chunk::MAX_BASE {
                     chunk.len()
                 } else {
                     let mut split_ix = cmp::min(
-                        chunk::MIN_BASE.saturating_sub(last_chunk.text.len()),
+                        chunk::MIN_BASE.saturating_sub(last_chunk.len()),
                         chunk.len(),
                     );
                     while !chunk.is_char_boundary(split_ix) {
@@ -287,7 +335,7 @@ impl Rope {
         if self
             .chunks
             .first()
-            .is_some_and(|c| c.text.len() + text.len() <= chunk::MAX_BASE)
+            .is_some_and(|c| c.len() + text.len() <= chunk::MAX_BASE)
         {
             self.chunks
                 .update_first(|first_chunk| first_chunk.prepend_str(text), ());
@@ -306,7 +354,7 @@ impl Rope {
             let mut chunks = self.chunks.cursor::<()>(()).peekable();
             while let Some(chunk) = chunks.next() {
                 if chunks.peek().is_some() {
-                    assert!(chunk.text.len() + 3 >= chunk::MIN_BASE);
+                    assert!(chunk.len() + 3 >= chunk::MIN_BASE);
                 }
             }
         }
@@ -369,17 +417,28 @@ impl Rope {
         Chunks::new(self, range, true)
     }
 
+    /// The chunk `target` is in, and where that starts. In a long text only a part of the chunk
+    /// is looked at, see [`block`].
+    #[inline]
+    fn find<'a, D, T>(&'a self, target: &T, bias: Bias) -> (D, Option<ChunkSlice<'a>>)
+    where
+        D: TextDimension,
+        T: SeekTarget<'a, ChunkSummary, D>,
+    {
+        let (mut start, _, item) = self.chunks.find::<D, _>((), target, bias);
+        let slice = item.map(|chunk| chunk.window(&mut start, target, bias));
+        (start, slice)
+    }
+
     pub fn offset_to_offset_utf16(&self, offset: usize) -> OffsetUtf16 {
         if offset >= self.summary().len {
             return self.summary().len_utf16;
         }
-        let (start, _, item) =
-            self.chunks
-                .find::<Dimensions<usize, OffsetUtf16>, _>((), &offset, Bias::Left);
+        let (start, item) = self.find::<Dimensions<usize, OffsetUtf16>, _>(&offset, Bias::Left);
         let overshoot = offset - start.0;
         start.1
             + item.map_or(Default::default(), |chunk| {
-                chunk.as_slice().offset_to_offset_utf16(overshoot)
+                chunk.offset_to_offset_utf16(overshoot)
             })
     }
 
@@ -387,13 +446,11 @@ impl Rope {
         if offset >= self.summary().len_utf16 {
             return self.summary().len;
         }
-        let (start, _, item) =
-            self.chunks
-                .find::<Dimensions<OffsetUtf16, usize>, _>((), &offset, Bias::Left);
+        let (start, item) = self.find::<Dimensions<OffsetUtf16, usize>, _>(&offset, Bias::Left);
         let overshoot = offset - start.0;
         start.1
             + item.map_or(Default::default(), |chunk| {
-                chunk.as_slice().offset_utf16_to_offset(overshoot)
+                chunk.offset_utf16_to_offset(overshoot)
             })
     }
 
@@ -401,14 +458,9 @@ impl Rope {
         if offset >= self.summary().len {
             return self.summary().lines;
         }
-        let (start, _, item) =
-            self.chunks
-                .find::<Dimensions<usize, Point>, _>((), &offset, Bias::Left);
+        let (start, item) = self.find::<Dimensions<usize, Point>, _>(&offset, Bias::Left);
         let overshoot = offset - start.0;
-        start.1
-            + item.map_or(Point::zero(), |chunk| {
-                chunk.as_slice().offset_to_point(overshoot)
-            })
+        start.1 + item.map_or(Point::zero(), |chunk| chunk.offset_to_point(overshoot))
     }
 
     /// Byte offset of the `chars`-th `char` of the rope (its length when
@@ -418,17 +470,14 @@ impl Rope {
         if chars >= self.summary().chars {
             return self.summary().len;
         }
-        let (start, _, item) = self.chunks.find::<Dimensions<CharOffset, usize>, _>(
-            (),
-            &CharOffset(chars),
-            Bias::Left,
-        );
+        let (start, item) =
+            self.find::<Dimensions<CharOffset, usize>, _>(&CharOffset(chars), Bias::Left);
         let overshoot = chars - start.0.0;
         start.1
             + item.map_or(0, |chunk| {
                 let mut bits = chunk.chars();
                 if overshoot as u32 >= bits.count_ones() {
-                    return chunk.as_slice().len();
+                    return chunk.len();
                 }
                 for _ in 0..overshoot {
                     bits &= bits - 1;
@@ -442,9 +491,7 @@ impl Rope {
         if offset >= self.summary().len {
             return self.summary().chars;
         }
-        let (start, _, item) =
-            self.chunks
-                .find::<Dimensions<usize, CharOffset>, _>((), &offset, Bias::Left);
+        let (start, item) = self.find::<Dimensions<usize, CharOffset>, _>(&offset, Bias::Left);
         let overshoot = offset - start.0;
         start.1.0
             + item.map_or(0, |chunk| {
@@ -459,13 +506,11 @@ impl Rope {
         if offset >= self.summary().len {
             return self.summary().lines_utf16();
         }
-        let (start, _, item) =
-            self.chunks
-                .find::<Dimensions<usize, PointUtf16>, _>((), &offset, Bias::Left);
+        let (start, item) = self.find::<Dimensions<usize, PointUtf16>, _>(&offset, Bias::Left);
         let overshoot = offset - start.0;
         start.1
             + item.map_or(PointUtf16::zero(), |chunk| {
-                chunk.as_slice().offset_to_point_utf16(overshoot)
+                chunk.offset_to_point_utf16(overshoot)
             })
     }
 
@@ -473,13 +518,11 @@ impl Rope {
         if point >= self.summary().lines {
             return self.summary().lines_utf16();
         }
-        let (start, _, item) =
-            self.chunks
-                .find::<Dimensions<Point, PointUtf16>, _>((), &point, Bias::Left);
+        let (start, item) = self.find::<Dimensions<Point, PointUtf16>, _>(&point, Bias::Left);
         let overshoot = point - start.0;
         start.1
             + item.map_or(PointUtf16::zero(), |chunk| {
-                chunk.as_slice().point_to_point_utf16(overshoot)
+                chunk.point_to_point_utf16(overshoot)
             })
     }
 
@@ -487,14 +530,11 @@ impl Rope {
         if point >= self.summary().lines_utf16() {
             return self.summary().lines;
         }
-        let mut cursor = self.chunks.cursor::<Dimensions<PointUtf16, Point>>(());
-        cursor.seek(&point, Bias::Left);
-        let overshoot = point - cursor.start().0;
-        cursor.start().1
-            + cursor.item().map_or(Point::zero(), |chunk| {
-                chunk
-                    .as_slice()
-                    .offset_to_point(chunk.as_slice().point_utf16_to_offset(overshoot, false))
+        let (start, item) = self.find::<Dimensions<PointUtf16, Point>, _>(&point, Bias::Left);
+        let overshoot = point - start.0;
+        start.1
+            + item.map_or(Point::zero(), |chunk| {
+                chunk.offset_to_point(chunk.point_utf16_to_offset(overshoot, false))
             })
     }
 
@@ -503,23 +543,20 @@ impl Rope {
         if point >= self.summary().lines {
             return self.summary().len;
         }
-        let (start, _, item) =
-            self.chunks
-                .find::<Dimensions<Point, usize>, _>((), &point, Bias::Left);
+        let (start, item) = self.find::<Dimensions<Point, usize>, _>(&point, Bias::Left);
         let overshoot = point - start.0;
-        start.1 + item.map_or(0, |chunk| chunk.as_slice().point_to_offset(overshoot))
+        start.1 + item.map_or(0, |chunk| chunk.point_to_offset(overshoot))
     }
 
     pub fn point_to_offset_utf16(&self, point: Point) -> OffsetUtf16 {
         if point >= self.summary().lines {
             return self.summary().len_utf16;
         }
-        let mut cursor = self.chunks.cursor::<Dimensions<Point, OffsetUtf16>>(());
-        cursor.seek(&point, Bias::Left);
-        let overshoot = point - cursor.start().0;
-        cursor.start().1
-            + cursor.item().map_or(OffsetUtf16(0), |chunk| {
-                chunk.as_slice().point_to_offset_utf16(overshoot)
+        let (start, item) = self.find::<Dimensions<Point, OffsetUtf16>, _>(&point, Bias::Left);
+        let overshoot = point - start.0;
+        start.1
+            + item.map_or(OffsetUtf16(0), |chunk| {
+                chunk.point_to_offset_utf16(overshoot)
             })
     }
 
@@ -539,30 +576,20 @@ impl Rope {
         if point >= self.summary().lines_utf16() {
             return self.summary().len;
         }
-        let (start, _, item) =
-            self.chunks
-                .find::<Dimensions<PointUtf16, usize>, _>((), &point, Bias::Left);
+        let (start, item) = self.find::<Dimensions<PointUtf16, usize>, _>(&point, Bias::Left);
         let overshoot = point - start.0;
-        start.1
-            + item.map_or(0, |chunk| {
-                chunk.as_slice().point_utf16_to_offset(overshoot, clip)
-            })
+        start.1 + item.map_or(0, |chunk| chunk.point_utf16_to_offset(overshoot, clip))
     }
 
     fn point_utf16_to_offset_utf16_impl(&self, point: PointUtf16, clip: bool) -> OffsetUtf16 {
         if point >= self.summary().lines_utf16() {
             return self.summary().len_utf16;
         }
-        let mut cursor = self
-            .chunks
-            .cursor::<Dimensions<PointUtf16, OffsetUtf16>>(());
-        cursor.seek(&point, Bias::Left);
-        let overshoot = point - cursor.start().0;
-        cursor.start().1
-            + cursor.item().map_or(OffsetUtf16(0), |chunk| {
-                chunk
-                    .as_slice()
-                    .offset_to_offset_utf16(chunk.as_slice().point_utf16_to_offset(overshoot, clip))
+        let (start, item) = self.find::<Dimensions<PointUtf16, OffsetUtf16>, _>(&point, Bias::Left);
+        let overshoot = point - start.0;
+        start.1
+            + item.map_or(OffsetUtf16(0), |chunk| {
+                chunk.offset_to_offset_utf16(chunk.point_utf16_to_offset(overshoot, clip))
             })
     }
 
@@ -570,13 +597,11 @@ impl Rope {
         if point.0 >= self.summary().lines_utf16() {
             return self.summary().lines;
         }
-        let (start, _, item) =
-            self.chunks
-                .find::<Dimensions<PointUtf16, Point>, _>((), &point.0, Bias::Left);
+        let (start, item) = self.find::<Dimensions<PointUtf16, Point>, _>(&point.0, Bias::Left);
         let overshoot = Unclipped(point.0 - start.0);
         start.1
             + item.map_or(Point::zero(), |chunk| {
-                chunk.as_slice().unclipped_point_utf16_to_point(overshoot)
+                chunk.unclipped_point_utf16_to_point(overshoot)
             })
     }
 
@@ -588,30 +613,30 @@ impl Rope {
     }
 
     pub fn clip_offset_utf16(&self, offset: OffsetUtf16, bias: Bias) -> OffsetUtf16 {
-        let (start, _, item) = self.chunks.find::<OffsetUtf16, _>((), &offset, Bias::Right);
+        let (start, item) = self.find::<OffsetUtf16, _>(&offset, Bias::Right);
         if let Some(chunk) = item {
             let overshoot = offset - start;
-            start + chunk.as_slice().clip_offset_utf16(overshoot, bias)
+            start + chunk.clip_offset_utf16(overshoot, bias)
         } else {
             self.summary().len_utf16
         }
     }
 
     pub fn clip_point(&self, point: Point, bias: Bias) -> Point {
-        let (start, _, item) = self.chunks.find::<Point, _>((), &point, Bias::Right);
+        let (start, item) = self.find::<Point, _>(&point, Bias::Right);
         if let Some(chunk) = item {
             let overshoot = point - start;
-            start + chunk.as_slice().clip_point(overshoot, bias)
+            start + chunk.clip_point(overshoot, bias)
         } else {
             self.summary().lines
         }
     }
 
     pub fn clip_point_utf16(&self, point: Unclipped<PointUtf16>, bias: Bias) -> PointUtf16 {
-        let (start, _, item) = self.chunks.find::<PointUtf16, _>((), &point.0, Bias::Right);
+        let (start, item) = self.find::<PointUtf16, _>(&point.0, Bias::Right);
         if let Some(chunk) = item {
             let overshoot = Unclipped(point.0 - start);
-            start + chunk.as_slice().clip_point_utf16(overshoot, bias)
+            start + chunk.clip_point_utf16(overshoot, bias)
         } else {
             self.summary().lines_utf16()
         }
@@ -771,7 +796,7 @@ impl<'a> Cursor<'a> {
         if let Some(start_chunk) = self.chunks.item() {
             let start_ix = self.offset - self.chunks.start();
             let end_ix = cmp::min(end_offset, self.chunks.end()) - self.chunks.start();
-            slice.push_chunk(start_chunk.slice(start_ix..end_ix));
+            slice.push_part(start_chunk, start_ix..end_ix);
         }
 
         if end_offset > self.chunks.end() {
@@ -781,7 +806,7 @@ impl<'a> Cursor<'a> {
             });
             if let Some(end_chunk) = self.chunks.item() {
                 let end_ix = end_offset - self.chunks.start();
-                slice.push_chunk(end_chunk.slice(0..end_ix));
+                slice.push_part(end_chunk, 0..end_ix);
             }
         }
 
@@ -807,7 +832,7 @@ impl<'a> Cursor<'a> {
             let chunk_start = *self.chunks.start();
             let chunk_end = self.chunks.end();
             let end = cmp::min(end_offset, chunk_end);
-            text.push_str(&chunk.text[self.offset - chunk_start..end - chunk_start]);
+            text.push_str(&chunk.text()[self.offset - chunk_start..end - chunk_start]);
             if end_offset < chunk_end {
                 break;
             }
@@ -836,7 +861,7 @@ impl<'a> Cursor<'a> {
         if let Some(start_chunk) = self.chunks.item() {
             let start_ix = self.offset - self.chunks.start();
             let end_ix = cmp::min(end_offset, self.chunks.end()) - self.chunks.start();
-            summary.add_assign(&D::from_chunk(start_chunk.slice(start_ix..end_ix)));
+            summary.add_assign(&start_chunk.measure::<D>(start_ix..end_ix));
         }
 
         if end_offset > self.chunks.end() {
@@ -844,7 +869,7 @@ impl<'a> Cursor<'a> {
             summary.add_assign(&self.chunks.summary(&end_offset, Bias::Right));
             if let Some(end_chunk) = self.chunks.item() {
                 let end_ix = end_offset - self.chunks.start();
-                summary.add_assign(&D::from_chunk(end_chunk.slice(0..end_ix)));
+                summary.add_assign(&end_chunk.measure::<D>(0..end_ix));
             }
         }
 
@@ -1003,11 +1028,11 @@ impl<'a> Chunks<'a> {
 
         if let Some(chunk) = self.chunks.item() {
             let mut end_ix = self.offset - *self.chunks.start();
-            if chunk.text.as_bytes()[end_ix - 1] == b'\n' {
+            if chunk.text().as_bytes()[end_ix - 1] == b'\n' {
                 end_ix -= 1;
             }
 
-            if let Some(newline_ix) = chunk.text[..end_ix].rfind('\n') {
+            if let Some(newline_ix) = chunk.text()[..end_ix].rfind('\n') {
                 self.offset = *self.chunks.start() + newline_ix + 1;
                 if self.offset_is_valid() {
                     return true;
@@ -1019,7 +1044,7 @@ impl<'a> Chunks<'a> {
             .search_backward(|summary| summary.text.lines.row > 0);
         self.offset = *self.chunks.start();
         if let Some(chunk) = self.chunks.item()
-            && let Some(newline_ix) = chunk.text.rfind('\n')
+            && let Some(newline_ix) = chunk.text().rfind('\n')
         {
             self.offset += newline_ix + 1;
             if self.offset_is_valid() {
@@ -1041,14 +1066,14 @@ impl<'a> Chunks<'a> {
 
     pub fn peek(&self) -> Option<&'a str> {
         let (chunk, slice_range) = self.current_chunk()?;
-        Some(&chunk.text[slice_range])
+        Some(&chunk.text()[slice_range])
     }
 
     /// Unlike `peek`, this can return bytes starting or ending inside a UTF-8 character.
     /// The initial offset passed to `new` must still be a character boundary.
     pub fn peek_bytes(&self) -> Option<&'a [u8]> {
         let (chunk, slice_range) = self.current_chunk()?;
-        Some(&chunk.text.as_bytes()[slice_range])
+        Some(&chunk.text().as_bytes()[slice_range])
     }
 
     fn current_chunk(&self) -> Option<(&'a Chunk, Range<usize>)> {
@@ -1074,8 +1099,18 @@ impl<'a> Chunks<'a> {
     /// Returns bitmaps that represent character positions and tab positions
     pub fn peek_with_bitmaps(&self) -> Option<ChunkBitmaps<'a>> {
         let (chunk, slice_range) = self.current_chunk()?;
+        if chunk.block().is_some() {
+            let text = &chunk.text()[slice_range];
+            let window = if self.reversed {
+                let start = text.len().saturating_sub(Chunk::MASK_BITS);
+                ChunkSlice::new(&text[text.ceil_char_boundary(start)..])
+            } else {
+                Windows(text).next()?
+            };
+            return Some(window.bitmaps());
+        }
         let chunk_start_offset = slice_range.start;
-        let slice_text = &chunk.text[slice_range];
+        let slice_text = &chunk.text()[slice_range];
 
         // Shift the tabs to align with our slice window
         let shifted_tabs = chunk.tabs() >> chunk_start_offset;
@@ -1212,7 +1247,7 @@ impl<'a> Bytes<'a> {
         }
         let start = self.range.start.saturating_sub(chunk_start);
         let end = self.range.end - chunk_start;
-        Some(&chunk.text.as_bytes()[start..chunk.text.len().min(end)])
+        Some(&chunk.text().as_bytes()[start..chunk.len().min(end)])
     }
 }
 
@@ -1333,7 +1368,7 @@ impl sum_tree::Item for Chunk {
 
     fn summary(&self, _cx: ()) -> Self::Summary {
         ChunkSummary {
-            text: self.as_slice().text_summary(),
+            text: self.measure(0..self.len()),
         }
     }
 }
@@ -1511,6 +1546,10 @@ pub trait TextDimension:
 {
     fn from_text_summary(summary: &TextSummary) -> Self;
     fn from_chunk(chunk: ChunkSlice) -> Self;
+    /// The same of a text of any length.
+    fn from_text(text: &str) -> Self {
+        block::measure(text)
+    }
     fn add_assign(&mut self, other: &Self);
 }
 
@@ -1525,6 +1564,10 @@ impl<D1: TextDimension, D2: TextDimension> TextDimension for Dimensions<D1, D2, 
 
     fn from_chunk(chunk: ChunkSlice) -> Self {
         Dimensions(D1::from_chunk(chunk), D2::from_chunk(chunk), ())
+    }
+
+    fn from_text(text: &str) -> Self {
+        Dimensions(D1::from_text(text), D2::from_text(text), ())
     }
 
     fn add_assign(&mut self, other: &Self) {
@@ -1576,6 +1619,10 @@ impl TextDimension for usize {
         chunk.len()
     }
 
+    fn from_text(text: &str) -> Self {
+        text.len()
+    }
+
     fn add_assign(&mut self, other: &Self) {
         *self += other;
     }
@@ -1592,6 +1639,24 @@ impl<'a> sum_tree::Dimension<'a, ChunkSummary> for CharOffset {
 
     fn add_summary(&mut self, summary: &'a ChunkSummary, _: ()) {
         self.0 += summary.text.chars;
+    }
+}
+
+impl TextDimension for CharOffset {
+    fn from_text_summary(summary: &TextSummary) -> Self {
+        CharOffset(summary.chars)
+    }
+
+    fn from_chunk(chunk: ChunkSlice) -> Self {
+        CharOffset(chunk.chars().count_ones() as usize)
+    }
+
+    fn from_text(text: &str) -> Self {
+        CharOffset(block::count_chars(text))
+    }
+
+    fn add_assign(&mut self, other: &Self) {
+        self.0 += other.0;
     }
 }
 
@@ -1612,6 +1677,10 @@ impl TextDimension for OffsetUtf16 {
 
     fn from_chunk(chunk: ChunkSlice) -> Self {
         chunk.len_utf16()
+    }
+
+    fn from_text(text: &str) -> Self {
+        OffsetUtf16(block::count_utf16(text))
     }
 
     fn add_assign(&mut self, other: &Self) {
@@ -1638,6 +1707,11 @@ impl TextDimension for Point {
         chunk.lines()
     }
 
+    fn from_text(text: &str) -> Self {
+        let column = block::last_line(text).len();
+        Point::new(block::count_newlines(text) as u32, column as u32)
+    }
+
     fn add_assign(&mut self, other: &Self) {
         *self += other;
     }
@@ -1662,6 +1736,13 @@ impl TextDimension for PointUtf16 {
         PointUtf16 {
             row: chunk.lines().row,
             column: chunk.last_line_len_utf16(),
+        }
+    }
+
+    fn from_text(text: &str) -> Self {
+        PointUtf16 {
+            row: block::count_newlines(text) as u32,
+            column: block::count_utf16(block::last_line(text)) as u32,
         }
     }
 
@@ -2023,6 +2104,114 @@ mod tests {
         assert_eq!(lines.next(), Some("longer line test"));
         assert_eq!(lines.next(), Some("abc"));
         assert_eq!(lines.next(), None);
+    }
+
+    /// A rope of blocks gives the same as one of usual chunks, also when it is cut and put
+    /// together again.
+    #[gpui::test(iterations = 200)]
+    fn test_blocks(mut rng: StdRng) {
+        let len = rng.random_range(0..2000);
+        let mut expected: String = RandomCharIter::new(&mut rng).take(len).collect();
+        let mut blocks = Rope::new();
+        blocks.push_blocks(&expected);
+        assert_eq!(
+            blocks.chunks.iter().any(|c| c.block().is_some()),
+            expected.len() > chunk::MAX_BASE
+        );
+        for _ in 0..rng.random_range(0..8) {
+            let start = clip_offset(&expected, rng.random_range(0..=expected.len()), Left);
+            let end = clip_offset(&expected, rng.random_range(start..=expected.len()), Right);
+            let len = rng.random_range(0..100);
+            let new: String = RandomCharIter::new(&mut rng).take(len).collect();
+            blocks.replace(start..end, &new);
+            blocks.check_invariants();
+            expected.replace_range(start..end, &new);
+        }
+        let mut usual = Rope::new();
+        for c in expected.chars() {
+            usual.push(c.encode_utf8(&mut [0; 4]));
+        }
+        assert!(usual.chunks.iter().all(|c| c.block().is_none()));
+
+        assert_eq!(blocks.text(), expected);
+        assert_eq!(blocks.summary(), usual.summary());
+        assert_eq!(blocks.summary(), TextSummary::from(expected.as_str()));
+        for offset in 0..=expected.len() + 1 {
+            for bias in [Left, Right] {
+                assert_eq!(
+                    blocks.clip_offset(offset, bias),
+                    usual.clip_offset(offset, bias)
+                );
+                assert_eq!(
+                    blocks.clip_offset_utf16(OffsetUtf16(offset), bias),
+                    usual.clip_offset_utf16(OffsetUtf16(offset), bias)
+                );
+            }
+            assert_eq!(blocks.char_to_offset(offset), usual.char_to_offset(offset));
+            assert_eq!(
+                blocks.is_char_boundary(offset),
+                expected.is_char_boundary(offset)
+            );
+            if !expected.is_char_boundary(offset) {
+                continue;
+            }
+            let point = usual.offset_to_point(offset);
+            assert_eq!(blocks.offset_to_point(offset), point);
+            assert_eq!(blocks.point_to_offset(point), offset);
+            assert_eq!(blocks.offset_to_char(offset), usual.offset_to_char(offset));
+            let utf16 = usual.offset_to_point_utf16(offset);
+            assert_eq!(blocks.offset_to_point_utf16(offset), utf16);
+            assert_eq!(blocks.point_utf16_to_offset(utf16), offset);
+            assert_eq!(blocks.point_utf16_to_point(utf16), point);
+            assert_eq!(blocks.point_to_point_utf16(point), utf16);
+            let utf16 = usual.offset_to_offset_utf16(offset);
+            assert_eq!(blocks.offset_to_offset_utf16(offset), utf16);
+            assert_eq!(blocks.offset_utf16_to_offset(utf16), offset);
+            let end = clip_offset(&expected, rng.random_range(offset..=expected.len()), Right);
+            let slice = &expected[offset..end];
+            assert_eq!(blocks.slice(offset..end).text(), slice);
+            assert_eq!(
+                blocks.cursor(offset).summary::<TextSummary>(end),
+                TextSummary::from(slice)
+            );
+            assert_eq!(
+                blocks.cursor(offset).summary::<PointUtf16>(end),
+                TextSummary::from(slice).lines_utf16()
+            );
+            assert_eq!(
+                blocks.reversed_chars_at(offset).next(),
+                expected[..offset].chars().next_back()
+            );
+            for reversed in [false, true] {
+                let chunks = Chunks::new(&blocks, offset..end, reversed);
+                let mut parts = Vec::new();
+                for part in ChunkWithBitmaps(chunks) {
+                    let same = Chunk::new(part.text);
+                    // (those of a chunk may go on after the text)
+                    let mask = (1 as Bitmap)
+                        .unbounded_shl(part.text.len() as u32)
+                        .wrapping_sub(1);
+                    assert_eq!(part.chars & mask, same.chars());
+                    assert_eq!(part.tabs & mask, same.tabs());
+                    assert_eq!(part.newlines & mask, same.newlines());
+                    parts.push(part.text);
+                }
+                if reversed {
+                    parts.reverse();
+                }
+                assert_eq!(parts.concat(), slice);
+            }
+        }
+        for row in 0..=blocks.max_point().row {
+            assert_eq!(blocks.line_len(row), usual.line_len(row));
+            for column in 0..20 {
+                let point = Unclipped(PointUtf16::new(row, column));
+                assert_eq!(
+                    blocks.unclipped_point_utf16_to_offset(point),
+                    usual.unclipped_point_utf16_to_offset(point)
+                );
+            }
+        }
     }
 
     #[gpui::test(iterations = 100)]
@@ -2679,7 +2868,7 @@ mod tests {
         fn text(&self) -> String {
             let mut text = String::new();
             for chunk in self.chunks.cursor::<()>(()) {
-                text.push_str(&chunk.text);
+                text.push_str(chunk.text());
             }
             text
         }
