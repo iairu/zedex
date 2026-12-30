@@ -275,47 +275,64 @@ impl Into<Chunk> for ChunkSlice<'_> {
     }
 }
 
+/// The highest bit of each byte.
+const HIGH: u64 = 0x8080_8080_8080_8080;
+
+/// The highest bit of each byte of `word`, the first byte's as the lowest.
+#[inline(always)]
+const fn high_bits(word: u64) -> u8 {
+    (((word & HIGH) >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8
+}
+
+/// Sets the highest bit of the bytes that are `byte`. The other bits mean nothing.
+#[inline(always)]
+const fn bytes_equal(word: u64, byte: u8) -> u64 {
+    let other = word ^ u64::from_ne_bytes([byte; 8]);
+    !(((other & !HIGH) + !HIGH) | other)
+}
+
+/// Sets the highest bit of the bytes that a character starts with, those that are not 10xxxxxx.
+/// The other bits mean nothing.
+#[inline(always)]
+const fn char_starts(word: u64) -> u64 {
+    !word | (word << 1)
+}
+
 impl<'a> ChunkSlice<'a> {
     /// `text`, which is no longer than [`MAX_BASE`].
     #[inline(always)]
     pub(crate) fn new(text: &'a str) -> Self {
         debug_assert!(text.len() <= MAX_BASE);
 
-        const CHUNK_SIZE: usize = 8;
+        const WORD: usize = size_of::<u64>();
 
-        let mut chars_bytes = [0; MAX_BASE / CHUNK_SIZE];
-        let mut newlines_bytes = [0; MAX_BASE / CHUNK_SIZE];
-        let mut tabs_bytes = [0; MAX_BASE / CHUNK_SIZE];
-        let mut chars_utf16_bytes = [0; MAX_BASE / CHUNK_SIZE];
+        let mut chars_bytes = [0; MAX_BASE / WORD];
+        let mut newlines_bytes = [0; MAX_BASE / WORD];
+        let mut tabs_bytes = [0; MAX_BASE / WORD];
+        let mut chars_utf16_bytes = [0; MAX_BASE / WORD];
 
-        let mut chunk_ix = 0;
-
-        let mut bytes = text.as_bytes();
-        while !bytes.is_empty() {
-            let (chunk, rest) = bytes.split_at(bytes.len().min(CHUNK_SIZE));
-            bytes = rest;
-
-            let mut chars = 0;
-            let mut newlines = 0;
-            let mut tabs = 0;
-            let mut chars_utf16 = 0;
-
-            for (ix, &b) in chunk.iter().enumerate() {
-                chars |= (is_utf8_char_boundary(b) as u8) << ix;
-                newlines |= ((b == b'\n') as u8) << ix;
-                tabs |= ((b == b'\t') as u8) << ix;
-                // b >= 240 when we are at the first byte of the 4 byte encoded
-                // utf-8 code point (U+010000 or greater) it means that it would
-                // be encoded as two 16-bit code units in utf-16
-                chars_utf16 |= ((b >= 240) as u8) << ix;
-            }
-
-            chars_bytes[chunk_ix] = chars;
-            newlines_bytes[chunk_ix] = newlines;
-            tabs_bytes[chunk_ix] = tabs;
-            chars_utf16_bytes[chunk_ix] = chars_utf16;
-
-            chunk_ix += 1;
+        // Eight bytes at once, and not in a loop that the compiler would have to unroll: built with
+        // a profile it left the loop as it was, which took six times as long.
+        let mut mark = |ix: usize, word: [u8; WORD]| {
+            let word = u64::from_le_bytes(word);
+            chars_bytes[ix] = high_bits(char_starts(word));
+            newlines_bytes[ix] = high_bits(bytes_equal(word, b'\n'));
+            tabs_bytes[ix] = high_bits(bytes_equal(word, b'\t'));
+            // b >= 240 when we are at the first byte of the 4 byte encoded
+            // utf-8 code point (U+010000 or greater) it means that it would
+            // be encoded as two 16-bit code units in utf-16
+            chars_utf16_bytes[ix] = high_bits(word & (word << 1) & (word << 2) & (word << 3));
+        };
+        let (words, rest) = text.as_bytes().as_chunks::<WORD>();
+        for (ix, word) in words.iter().enumerate() {
+            mark(ix, *word);
+        }
+        if !rest.is_empty() {
+            let mut word = [0; WORD];
+            word[..rest.len()].copy_from_slice(rest);
+            mark(words.len(), word);
+            // what the word was filled up with is no character
+            chars_bytes[words.len()] &= (1 << rest.len()) - 1;
         }
 
         let chars = Bitmap::from_le_bytes(chars_bytes);
@@ -959,6 +976,26 @@ mod tests {
             let text_slice = &text[range.clone()];
             let chunk_slice = chunk.slice(range);
             verify_chunk(chunk_slice, text_slice);
+        }
+    }
+
+    #[test]
+    fn test_marks_of_a_word() {
+        // Every byte at every place, beside bytes that a carry could come from or go to.
+        for byte in 0..=u8::MAX {
+            for other in [0, b'\t', b'\n', 0x7f, 0x80, 0xbf, 0xc0, 0xff] {
+                for ix in 0..8 {
+                    let mut bytes = [other; 8];
+                    bytes[ix] = byte;
+                    let word = u64::from_le_bytes(bytes);
+                    let bits = |is: fn(u8) -> bool| {
+                        (0..8).fold(0, |bits, ix| bits | (is(bytes[ix]) as u8) << ix)
+                    };
+                    assert_eq!(high_bits(char_starts(word)), bits(is_utf8_char_boundary));
+                    assert_eq!(high_bits(bytes_equal(word, b'\n')), bits(|b| b == b'\n'));
+                    assert_eq!(high_bits(bytes_equal(word, b'\t')), bits(|b| b == b'\t'));
+                }
+            }
         }
     }
 
